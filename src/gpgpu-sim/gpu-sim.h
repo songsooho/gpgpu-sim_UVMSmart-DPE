@@ -38,6 +38,12 @@
 #include <fstream>
 #include <list>
 #include <stdio.h>
+#include <deque>
+#include <unordered_map>
+#include <cmath>
+#include <algorithm>
+#include <array>
+#include <bitset>
 
 #include <functional>
 
@@ -64,16 +70,35 @@
 #define SAMPLELOG 222
 #define DUMPLOG 333
 
+//SAFE_CONFIG
+#define N_RECENT 16  //최근 fault 개수(VABlock당)
+#define DECAY_INTERVAL 800 //변화없는거 감소시키는거 
+#define FREQ_MAX 8   //Freq_max값
+#define RECENT_BLOCK 32 //최근 VABlock 64개의 numsharer, freq값들
 
+//randomscore
+#define PATTERN_UPDATE_INTERVAL 50000
+#define WORK_TIME_BASE 500000
 
-
+//access_stamp
+#define BB_QUEUE_NUM 1024
+#define VA_QUEUE_NUM 32
+#define PREFETCH_FLAG 1
+#define EVICTION_FLAG 0
+#define BIN_N 8
+#define WRITE_TYPE 1
+#define READ_TYPE 0
+//
 
 enum dram_ctrl_t {
    DRAM_FIFO=0,
    DRAM_FRFCFS=1
 };
-
-
+/*
+enum class AccessPattern {
+   UNKNOWN, STREAM, STRIDE, PINGPONG, HOTSET, RANDOM
+};
+*/
 
 struct power_config {
 	power_config()
@@ -144,7 +169,12 @@ struct power_config {
 
 };
 
-
+struct bool_buffer {
+   std::bitset<32> bs;
+   int len = 0;
+   void push(bool is_write){ bs <<= 1; bs.set(0, is_write); if (len<32) ++len; }
+   float avg() const { return len ? float(bs.count())/len : 0.0; } 
+};
 
 struct memory_config {
    memory_config()
@@ -537,6 +567,16 @@ public:
 	page_no(p_n), mem_addr(addr), size(s), cycle(c), is_read(rw), sm_id(s_id), warp_id(w_id) {}
 };
 
+struct bb_info {
+	//ssibal
+	unsigned long long stamp;
+	mem_addr_t VA_addr;
+	mem_addr_t BB_addr;
+	mem_addr_t mem_addr;
+	enum mf_type type;
+};
+
+
 class gpgpu_new_stats {
 public:
     gpgpu_new_stats(const gpgpu_sim_config &config);
@@ -546,7 +586,8 @@ public:
     void print_access_pattern_detail(FILE *fout) const;
     void print_access_pattern(FILE *fout) const;
     void print_time_and_access(FILE *fout) const;
-  
+	void print_bb_access(FILE *fout) const;
+
     // for each shader of all global memory access
 
     // tlb hit 
@@ -586,7 +627,8 @@ public:
     std::map<mem_addr_t, unsigned >* page_access_times;
 
     // for each timestamp, which page is being accessed
-    std::list<access_info> time_and_page_access; 
+    std::list<access_info> time_and_page_access;
+	std::list<bb_info> time_and_bb_access;
 
     // ready lanes utilization     
     std::list<std::pair<unsigned long long, float> > pcie_read_utilization;
@@ -615,6 +657,18 @@ public:
 };
 
 // this class simulate the gmmu unit on chip
+struct AccessPattern{
+
+   float regular_score = 0.5;
+   //높을수록 재사용성 하락
+   float VA_score_unique = 0.5;
+   //높을수록 VABlock 덜 바뀜
+   unsigned long long VA_score_work_time = 2000;
+   float BB_score_flow_p = 0.5f;
+   float BB_score_flow_m = 0.5f;
+   float BB_score_flow_z = 0.0f;
+   float BB_score_oob = 0.0f;
+};
 
 class gmmu_t {
 public:
@@ -641,8 +695,6 @@ public:
 
    void register_prefetch(mem_addr_t m_device_addr, mem_addr_t m_device_allocation_ptr, size_t m_cnt, struct CUstream_st *m_stream);
    void activate_prefetch(mem_addr_t m_device_addr, size_t m_cnt, struct CUstream_st *m_stream);
-   
-   struct lp_tree_node* build_lp_tree(mem_addr_t addr, size_t size);
    void reset_large_page_info(struct lp_tree_node* node);
    void reset_lp_tree_node(struct lp_tree_node* node);
    struct lp_tree_node* get_lp_node(mem_addr_t addr);
@@ -651,9 +703,8 @@ public:
    mem_addr_t get_basic_block(struct lp_tree_node *root, mem_addr_t addr);
 
    void fill_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks);
-   void remove_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks);
-   void traverse_and_fill_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks);
-   void traverse_and_remove_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks);
+   
+   
 
    bool pcie_transfers_completed();
 
@@ -664,6 +715,19 @@ public:
 
    float get_pcie_utilization(unsigned num_pages);
 
+   void remove_lp_tree(struct lp_tree_node* node, struct VABlock_config* cfg, unsigned long long current_time, std::set<mem_addr_t>& scheduled_basic_blocks);
+   void traverse_and_fill_lp_tree(struct lp_tree_node* node, int thr, std::set<mem_addr_t>& scheduled_basic_blocks);
+   void traverse_and_remove_lp_tree(struct lp_tree_node* node, int thr, unsigned long long current_time, struct VABlock_config* cfg, std::set<mem_addr_t>& scheduled_basic_blocks);
+   struct lp_tree_node* build_lp_tree(mem_addr_t addr, size_t size, struct VABlock_config* cfg);
+   void update_access_stamp(mem_fetch* mf);
+   void update_pattern_score();
+   void update_random_score(std::list<int>& stride_BB, int type);
+   //SAFE
+   void update_VABlock_Info(std::map<mem_addr_t, std::list<mem_fetch*> > &page_fault_this_turn);   //SAFE에 필요한 parameter 업데이트
+   int get_threshold(struct VABlock_config* cfg, bool prefetch);                                                  //TBN threshold계산하는 함수
+   void push_recent_block(struct VABlock_config *cfg, mem_addr_t addr);                            //최근 접근 VABlock들 queue에 넣어주는 함수
+   //void print(struct VABlock_config *cfg);
+   //
    void do_hardware_prefetch (std::map<mem_addr_t, std::list<mem_fetch*> > &page_fault_this_turn);
 
    void reserve_pages_insert(mem_addr_t addr, unsigned mem_access_uid);
@@ -810,6 +874,17 @@ private:
     std::list<event_stats*> writeback_stats;
 
     std::list<struct lp_tree_node*> large_page_info;
+    std::deque<struct recent_access_block> rec_acs_blk;      //최근 64개 VAblock의 sharer값
+    std::map<mem_addr_t, struct VABlock_config*> VABlock_info; //VAblock별 safe파라미터들
+    double avg_sharer = 0.0;                                   
+    double avg_freq = 0.0;
+    //256개, BB단위로 관리 
+    std::array<std::deque<struct access_log_BB>, 2> access_stamp_bb;
+    //64개, VABlock단위로 관리
+    std::array<std::deque<struct access_log_VA>, 2> access_stamp_VA;
+
+    unsigned long long pattern_update_time = 0;
+    std::array<struct AccessPattern, 2> Pattern_score;
     size_t total_allocation_size;
 
     bool over_sub;
@@ -825,6 +900,37 @@ struct lp_tree_node {
     struct lp_tree_node *right;
     uint32_t access_counter;
     uint8_t  RW;
+};
+
+struct VABlock_config {
+   mem_addr_t addr;
+   std::deque<unsigned> safe_recent_utlbs;
+   std::unordered_map<unsigned, int> safe_sharer;  //safe_freq
+   int safe_num_sharer = 0;
+   int safe_chgfreq_score = 0;
+   std::map<mem_addr_t, unsigned long long> bb_stamp;
+   std::map<mem_addr_t, unsigned long long> bb_evict_time;
+   unsigned long long last_access = 0ULL;
+   unsigned long long VA_evict_time = 0ULL;
+   unsigned long long safe_last_decay = 0ULL;
+   struct bool_buffer write_ratio;
+};
+
+struct recent_access_block {
+   mem_addr_t addr;
+   int num_sharer;
+   int chgfreq;
+};
+
+struct access_log_VA{
+	mem_addr_t addr;
+	unsigned long long stamp =0ULL;
+};
+
+struct access_log_BB {
+   mem_addr_t VA_addr;
+   mem_addr_t addr;
+   unsigned long long stamp = 0ULL;
 };
 
 class gpgpu_sim : public gpgpu_t {

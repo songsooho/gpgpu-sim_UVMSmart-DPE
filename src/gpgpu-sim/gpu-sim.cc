@@ -1692,6 +1692,13 @@ void gpgpu_new_stats::print_time_and_access(FILE *fout) const
     }
 }
 
+void gpgpu_new_stats::print_bb_access(FILE *fout) const
+{
+	    for(std::list<bb_info>::const_iterator iter = time_and_bb_access.begin(); iter != time_and_bb_access.end(); iter++) {
+				fprintf(fout, "%u 0x%x 0x%x %u %llu\n", iter->BB_addr, iter->VA_addr, iter->mem_addr, iter->type, iter->stamp);
+				    }
+}
+
 void gpgpu_new_stats::print(FILE *fout) const
 {
    fprintf(fout, "========================================UVM statistics==============================\n");  
@@ -2165,6 +2172,7 @@ bool gmmu_t::is_block_evictable(mem_addr_t addr, size_t size)
 
 void gmmu_t::page_eviction_procedure()
 {
+    unsigned long long current_time = gpu_sim_cycle + gpu_tot_sim_cycle;
     sort_valid_pages();
 
     std::list<std::pair<mem_addr_t, size_t> > evicted_pages;
@@ -2260,18 +2268,22 @@ void gmmu_t::page_eviction_procedure()
             page_addr = (*iter)->addr;
 
             root = get_lp_node(page_addr);
-
             bb_addr = get_basic_block(root, page_addr);
-
+            
             if ( is_block_evictable(bb_addr, MIN_PREFETCH_SIZE) ) {
                 update_basic_block(root, page_addr, MIN_PREFETCH_SIZE, false);
+                VABlock_info[root->addr]->bb_evict_time[bb_addr] = current_time;
                 break;
             }
         }
-
         if ( iter != valid_pages.end() ) {
             all_basic_blocks.insert( bb_addr );
-            traverse_and_remove_lp_tree(root, all_basic_blocks);
+            struct VABlock_config* cfg = VABlock_info[root->addr];
+            int thr = get_threshold(cfg, EVICTION_FLAG);
+            fprintf(stdout, "SYSTEM::EVICTION::addr:%x, thr:%d\n", root->addr, thr);
+            traverse_and_remove_lp_tree(root, thr, current_time, cfg, all_basic_blocks);
+            if(root->valid_size == 0)
+                cfg->VA_evict_time = current_time;
         }
 
         // group all contiguous basic blocks if possible
@@ -2464,7 +2476,7 @@ void gmmu_t::register_prefetch(mem_addr_t m_device_addr, mem_addr_t m_device_all
     prefetch_req_buffer.push_back(pre_q);
 }
 
-struct lp_tree_node* gmmu_t::build_lp_tree(mem_addr_t addr, size_t size)
+struct lp_tree_node* gmmu_t::build_lp_tree(mem_addr_t addr, size_t size, struct VABlock_config* cfg)
 {
 	struct lp_tree_node *node = new lp_tree_node();
 	node->addr = addr;
@@ -2474,23 +2486,33 @@ struct lp_tree_node* gmmu_t::build_lp_tree(mem_addr_t addr, size_t size)
 	node->RW = 0;
 	
 	if (size == MIN_PREFETCH_SIZE) {
+        cfg->bb_stamp[node->addr]; 
 		node->left = NULL;
 		node->right = NULL;
+
 	} else {
-		node->left = build_lp_tree(addr, size/2);
-		node->right = build_lp_tree(addr + size/2, size/2);
+		node->left = build_lp_tree(addr, size/2, cfg);
+		node->right = build_lp_tree(addr + size/2, size/2, cfg);
 	}
 	return node;
 }
 
 void gmmu_t::initialize_large_page(mem_addr_t start_addr, size_t size)
 {
-    struct lp_tree_node * root = build_lp_tree(start_addr, size);
-
+    
+    unsigned long long now = gpu_sim_cycle + gpu_tot_sim_cycle;
+    VABlock_config *cfg = new VABlock_config();
+    cfg->last_access = 0;
+	cfg->addr = start_addr;
+    cfg->safe_last_decay = now;
+    VABlock_info[start_addr] = cfg;
+    
+    struct lp_tree_node * root = build_lp_tree(start_addr, size, cfg);
     large_page_info.push_back(root);
 
     total_allocation_size += size;
 }
+//
 
 struct lp_tree_node* gmmu_t::get_lp_node(mem_addr_t addr) 
 {
@@ -2571,46 +2593,49 @@ void gmmu_t::fill_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& sched
 	}
 }
 
-void gmmu_t::remove_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks) 
+void gmmu_t::remove_lp_tree(struct lp_tree_node* node, struct VABlock_config* cfg, unsigned long long current_time, std::set<mem_addr_t>& scheduled_basic_blocks) 
 {
 	if (node->size == MIN_PREFETCH_SIZE) {
 		if (node->valid_size == MIN_PREFETCH_SIZE && is_block_evictable(node->addr, MIN_PREFETCH_SIZE)) {
 			node->valid_size = 0;
+            cfg->bb_evict_time[node->addr] = current_time;
 			scheduled_basic_blocks.insert(node->addr);
 		}
 	} else {
-		remove_lp_tree(node->left, scheduled_basic_blocks);
-		remove_lp_tree(node->right, scheduled_basic_blocks);
+		remove_lp_tree(node->left, cfg, current_time, scheduled_basic_blocks);
+		remove_lp_tree(node->right, cfg, current_time, scheduled_basic_blocks);
 		node->valid_size = node->left->valid_size + node->right->valid_size;
 	}
 }
 
-void gmmu_t::traverse_and_fill_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks) 
+void gmmu_t::traverse_and_fill_lp_tree(struct lp_tree_node* node, int thr, std::set<mem_addr_t>& scheduled_basic_blocks) 
 {
 	if (node->size != MIN_PREFETCH_SIZE) {
-		traverse_and_fill_lp_tree(node->left, scheduled_basic_blocks);
-		traverse_and_fill_lp_tree(node->right, scheduled_basic_blocks);
+		traverse_and_fill_lp_tree(node->left, thr, scheduled_basic_blocks);
+		traverse_and_fill_lp_tree(node->right, thr, scheduled_basic_blocks);
 		node->valid_size = node->left->valid_size + node->right->valid_size;
-	
-		if (node->valid_size != node->size && node->valid_size > node->size / 2) {
+        
+        double coverage = (100.0 * static_cast<double>(node->valid_size)) / static_cast<double>(node->size);
+		if (node->valid_size != node->size && coverage >= thr) {
 			fill_lp_tree(node, scheduled_basic_blocks);
 		}
 	}
 }
 
-void gmmu_t::traverse_and_remove_lp_tree(struct lp_tree_node* node, std::set<mem_addr_t>& scheduled_basic_blocks) 
+void gmmu_t::traverse_and_remove_lp_tree(struct lp_tree_node* node, int thr, unsigned long long current_time, struct VABlock_config* cfg, std::set<mem_addr_t>& scheduled_basic_blocks) 
 {
 	if (node->size != MIN_PREFETCH_SIZE) {
-		traverse_and_remove_lp_tree(node->left, scheduled_basic_blocks);
-		traverse_and_remove_lp_tree(node->right, scheduled_basic_blocks);
+		traverse_and_remove_lp_tree(node->left, thr, current_time, cfg, scheduled_basic_blocks);
+		traverse_and_remove_lp_tree(node->right, thr, current_time, cfg, scheduled_basic_blocks);
 		node->valid_size = node->left->valid_size + node->right->valid_size;
 	
-		if (node->valid_size != 0 && node->valid_size < node->size / 2) {
-			remove_lp_tree(node, scheduled_basic_blocks);
+        double coverage = (100.0 * static_cast<double>(node->valid_size)) / static_cast<double>(node->size);
+		if (node->valid_size != 0 && coverage < thr) {
+			remove_lp_tree(node, cfg, current_time, scheduled_basic_blocks);
 		}
 	}
 }
-
+//
 void gmmu_t::reserve_pages_insert(mem_addr_t addr, unsigned ma_uid)
 {
    mem_addr_t page_num = m_gpu->get_global_memory()->get_page_num(addr);
@@ -2850,6 +2875,13 @@ void gmmu_t::reset_large_page_info()
 {
      for ( std::list<struct lp_tree_node*>::iterator iter = large_page_info.begin(); iter != large_page_info.end(); iter++ ) {
         reset_lp_tree_node(*iter);
+        VABlock_info[(*iter)->addr]->last_access = 0;
+        VABlock_info[(*iter)->addr]->safe_last_decay = 0;
+        VABlock_info[(*iter)->addr]->VA_evict_time = 0;
+        VABlock_info[(*iter)->addr]->safe_recent_utlbs.clear();
+        VABlock_info[(*iter)->addr]->bb_stamp.clear();
+        VABlock_info[(*iter)->addr]->bb_evict_time.clear();
+        VABlock_info[(*iter)->addr]->safe_sharer.clear();
      }    
 
      over_sub = false;
@@ -3096,6 +3128,11 @@ void gmmu_t::cycle()
 
     num_write_stage_queue += pcie_write_latency_queue != NULL ? pcie_write_latency_queue->page_list.size() : 0;
 
+    if(over_sub && (gpu_sim_cycle + gpu_tot_sim_cycle - pattern_update_time) > PATTERN_UPDATE_INTERVAL)
+    {
+        update_pattern_score();
+        pattern_update_time = gpu_sim_cycle + gpu_tot_sim_cycle;
+    }
     if ( m_gpu->get_global_memory()->should_evict_page(num_read_stage_queue, num_write_stage_queue, m_config.free_page_buffer_percentage) ) {
 
 	if (m_config.enable_smart_runtime) {
@@ -3344,7 +3381,7 @@ void gmmu_t::cycle()
 	    mem_addr_t page_num = m_gpu->get_global_memory()->get_page_num( mf->get_mem_access().get_addr());
 	    check_write_stage_queue(page_num, false);
 
-            (m_gpu->getSIMTCluster(simt_cluster_id))->push_gmmu_cu_queue(mf);
+        (m_gpu->getSIMTCluster(simt_cluster_id))->push_gmmu_cu_queue(mf);
 
 	    m_new_stats->mf_page_hit[simt_cluster_id]++;
         } else {
@@ -3406,6 +3443,7 @@ void gmmu_t::cycle()
     }
 
     // call hardware prefetcher based on the current page faults
+    update_VABlock_Info(page_fault_this_turn);
     do_hardware_prefetch(page_fault_this_turn);
    
     // fetch from cluster's cu to gmmu queue and push it into the page table way delay queue
@@ -3414,13 +3452,12 @@ void gmmu_t::cycle()
         if(!(m_gpu->getSIMTCluster(i))->empty_cu_gmmu_queue()) {
 
             mem_fetch* mf = (m_gpu->getSIMTCluster(i))->front_cu_gmmu_queue();
-
+            update_access_stamp(mf);
             struct page_table_walk_latency_t pt_t;
             pt_t.mf = mf;
             pt_t.ready_cycle = gpu_sim_cycle+gpu_tot_sim_cycle + m_config.page_table_walk_latency;
 
             page_table_walk_queue.push_back(pt_t);    
-
             (m_gpu->getSIMTCluster(i))->pop_cu_gmmu_queue();
         }
     }
@@ -3445,7 +3482,7 @@ void gmmu_t::cycle()
 
 		 // all the memory fetches created by core on page fault were aggreagted earlier
                  // now they are replayed back together to the core
-	         for( map<mem_addr_t, std::list<mem_fetch*> >::iterator iter = pre_q.outgoing_replayable_nacks.begin();
+	         for( std::map<mem_addr_t, std::list<mem_fetch*> >::iterator iter = pre_q.outgoing_replayable_nacks.begin();
 		      iter != pre_q.outgoing_replayable_nacks.end(); iter++) {
 
 		      for(std::list<mem_fetch*>::iterator iter2 = iter->second.begin();
@@ -3554,6 +3591,308 @@ void gmmu_t::cycle()
     }
 }
 
+void gmmu_t::update_random_score(std::list<int>& stride_BB, int type)
+{
+    //score 값이 높을수록 regular workload
+    const int B = 2 * BIN_N + 1;
+    float stride_score = 0.0f;
+    std::vector<int> hist(B, 0);
+    int tot = stride_BB.size();
+	
+	int d;
+    for (std::list<int>::iterator it  = stride_BB.begin(); it != stride_BB.end(); it++) 
+    {
+        d = *it;
+        if(d > BIN_N)
+            d = BIN_N;
+        if(d < -BIN_N)
+            d = -BIN_N;
+        d = d + BIN_N;
+        hist[d]++;
+    }
+	int index = 0;
+	int m;
+	float weight, data;
+	for(std::vector<int>::iterator it = hist.begin(); it != hist.end(); it++)
+	{
+		m = BIN_N - std::abs(BIN_N - index);
+		weight = (float)m / (float)BIN_N;
+		//here modify
+		weight = std::pow(weight, 1.6f);
+
+		data = (float)*it / (float)tot;
+
+		stride_score += data * weight;
+		index++;
+	}
+    
+	float r_flow = std::abs(Pattern_score[type].BB_score_flow_m - Pattern_score[type].BB_score_flow_p);
+	r_flow += Pattern_score[type].BB_score_flow_z;
+
+
+	
+	if(Pattern_score[type].BB_score_oob >= 0.3f)
+		r_flow = 0.0f;
+	else {
+		r_flow *= (1.0f - (Pattern_score[type].BB_score_oob / 0.3f));
+	}
+
+	float flow_score = stride_score * r_flow;
+	float r_VA_unique = Pattern_score[type].VA_score_unique;
+	float r_work_score = 1.0f;
+	float unique_score = r_VA_unique;
+
+    Pattern_score[type].regular_score = std::max(flow_score, unique_score);  
+     
+    if(type == READ_TYPE) {
+        fprintf(stdout, "SYSTEM::READ\n");
+        fprintf(stdout, "SYSTEM::SCORE_UPDATE::stride:%f, r_flow:%f, u_V:%f, work_score:%f\n", 
+            stride_score, r_flow, r_VA_unique, r_work_score);
+        fprintf(stdout, "SYSTEM::SCORE_RESULT::OOB_score:%f, flow_score:%f, unique:%f, regular_score:%f\n",
+            Pattern_score[type].BB_score_oob, flow_score, unique_score, Pattern_score[type].regular_score);
+    }else {
+        fprintf(stdout, "SYSTEM::WRITE\n");
+        fprintf(stdout, "SYSTEM::SCORE_UPDATE::stride:%f, r_flow:%f, u_V:%f, work_score:%f\n", 
+            stride_score, r_flow, r_VA_unique, r_work_score);
+        fprintf(stdout, "SYSTEM::SCORE_RESULT::OOB_score:%f, flow_score:%f, unique:%f, regular_score:%f\n",
+            Pattern_score[type].BB_score_oob, flow_score, unique_score, Pattern_score[type].regular_score);
+	}
+}
+
+
+void gmmu_t::update_pattern_score()
+{
+    for(int type = 0; type < 2; type++)
+    {
+        //VA Block access_pattern 분석(VABlock 체류시간과 unique VAblock 개수)
+        size_t n = access_stamp_VA[type].size();
+		int max_reuse = 0;
+		std::map<mem_addr_t, int> reuse_VA;
+		for(size_t i = 0; i < n; i++){
+			reuse_VA[access_stamp_VA[type][i].addr]++;
+			if(reuse_VA[access_stamp_VA[type][i].addr] > max_reuse)
+				max_reuse = reuse_VA[access_stamp_VA[type][i].addr];
+		}
+		size_t work_VA_n = reuse_VA.size();
+		float unique_score = 4.0f - (float)work_VA_n;
+		unique_score = 1.0f / (1.0f + std::exp(unique_score));
+		unique_score = 1.0f - unique_score;
+		Pattern_score[type].VA_score_unique = std::max(unique_score, (float)max_reuse / (float)n);
+
+        
+        n = access_stamp_bb[type].size();
+        std::list<int> stride_BB;
+        int flow_pn = 0;
+		int flow_zero = 0;
+		int oob = 0;
+        int stride;
+        for(std::deque<struct access_log_BB>::iterator iter = access_stamp_bb[type].begin(); iter != access_stamp_bb[type].end(); iter++)
+        {
+
+            if(iter != access_stamp_bb[type].begin())
+            {
+                stride = (int)(std::prev(iter)->addr) - (int)(iter->addr);
+				if(stride < 2 && stride > -2) {
+					stride_BB.push_back(0);
+					flow_zero++;
+				} else {
+					stride_BB.push_back(stride);
+					if(stride > 1) flow_pn++;
+					if(std::abs(stride) > BIN_N) {
+						oob++;
+					}
+				}
+            }
+        }
+        Pattern_score[type].BB_score_flow_p = (float)flow_pn / (float) (n - 1);
+		Pattern_score[type].BB_score_flow_z = (float)flow_zero / (float) (n - 1);
+        Pattern_score[type].BB_score_flow_m = 1.0f - Pattern_score[type].BB_score_flow_p - Pattern_score[type].BB_score_flow_z;
+		Pattern_score[type].BB_score_oob = (float)oob / (float) (n - 1);
+        update_random_score(stride_BB, type);
+    }
+}
+
+void gmmu_t::update_access_stamp(mem_fetch* mf)
+{
+    const unsigned long long now = gpu_sim_cycle + gpu_tot_sim_cycle;
+    mem_addr_t page_addr= mf->get_addr();
+    struct lp_tree_node* root = get_lp_node(page_addr);
+    mem_addr_t bb_addr = get_basic_block(root, page_addr);
+	
+    mem_addr_t bb_index = bb_addr >> 16;
+    VABlock_info[root->addr]->last_access = now;
+    VABlock_info[root->addr]->bb_stamp[bb_addr] = now;
+    enum mf_type type = mf->get_type(); 
+    struct access_log_BB log_bb;
+	log_bb.VA_addr = root->addr;
+    log_bb.addr = bb_index;
+    log_bb.stamp = now;
+    access_stamp_bb[type].push_front(log_bb);
+    if(access_stamp_bb[type].size() > BB_QUEUE_NUM)
+		access_stamp_bb[type].pop_back();
+	struct bb_info bb;
+	bb.BB_addr = bb_index;
+	bb.mem_addr = page_addr;
+	bb.VA_addr = root->addr;
+	bb.stamp = now;
+	bb.type = type;
+	m_new_stats->time_and_bb_access.push_back(bb);
+
+    if(access_stamp_VA[type].empty() || access_stamp_VA[type].front().addr != root->addr)
+    {
+        struct access_log_VA log_VA;
+        log_VA.addr = root->addr;
+        log_VA.stamp = now;
+        access_stamp_VA[type].push_front(log_VA);
+        if(access_stamp_VA[type].size() > VA_QUEUE_NUM)
+            access_stamp_VA[type].pop_back();
+    }
+}
+
+
+void gmmu_t::update_VABlock_Info (std::map<mem_addr_t, std::list<mem_fetch*> > &page_fault_this_turn) {
+
+    unsigned long long now = gpu_sim_cycle + gpu_tot_sim_cycle;
+    std::map<mem_addr_t, std::set<unsigned>> VABlock_fault; //각 VABlock당 utlb_id
+
+    for ( std::map<mem_addr_t, std::list<mem_fetch*> >::iterator it = page_fault_this_turn.begin(); it != page_fault_this_turn.end(); it++) {
+        mem_addr_t page_addr = m_gpu->get_global_memory()->get_mem_addr(it->first);
+        struct lp_tree_node* root = get_lp_node(page_addr);
+        
+        for(std::list<mem_fetch*>::iterator mf_it = it->second.begin(); mf_it != it->second.end(); mf_it++){
+            mem_fetch* mf = *mf_it;
+            VABlock_fault[root->addr].insert(mf->get_sid());
+            VABlock_info[root->addr]->write_ratio.push(mf->get_type() == 1);
+
+        }
+    }
+    for ( std::map<mem_addr_t, std::set<unsigned>>::iterator it = VABlock_fault.begin(); it != VABlock_fault.end(); it++) {
+        struct VABlock_config* cfg = VABlock_info[it->first];
+        
+        for(std::set<unsigned>::iterator it2 = it->second.begin(); it2 != it->second.end(); it2++){
+            unsigned utlb_id = *it2;
+
+            if(cfg->safe_recent_utlbs.size() == N_RECENT){
+                unsigned temp_utlb_id = cfg->safe_recent_utlbs.back();
+                if(cfg->safe_sharer[temp_utlb_id] < 2)
+                    cfg->safe_sharer.erase(temp_utlb_id);
+                else
+                    cfg->safe_sharer[temp_utlb_id]--;
+                cfg->safe_recent_utlbs.pop_back();
+            }
+
+            cfg->safe_recent_utlbs.push_front(utlb_id);
+            cfg->safe_sharer[utlb_id]++;
+
+            if(cfg->safe_num_sharer != cfg->safe_sharer.size()){
+                if(cfg->safe_chgfreq_score < FREQ_MAX)
+                    cfg->safe_chgfreq_score++;
+                cfg->safe_num_sharer = cfg->safe_sharer.size();
+                
+            } else{
+                if(cfg->safe_chgfreq_score > 0)
+                    cfg->safe_chgfreq_score--;
+            }
+        }
+        push_recent_block(cfg, it->first);
+        cfg->safe_last_decay = now;
+    }
+    
+    for( std::map<mem_addr_t, VABlock_config*>::iterator it = VABlock_info.begin(); it != VABlock_info.end(); it++){
+        if(now - it->second->safe_last_decay >= DECAY_INTERVAL ){
+            if(it->second->safe_chgfreq_score > 0)
+                it->second->safe_chgfreq_score--;
+            it->second->safe_last_decay = now;
+        }
+    }
+
+    if (!rec_acs_blk.empty()) {
+        long long sum_sharer = 0;
+        long long sum_freq = 0;
+        for(std::deque<struct recent_access_block>::iterator it = rec_acs_blk.begin(); it != rec_acs_blk.end(); it++){
+            sum_sharer += it->num_sharer;
+            sum_freq += it->chgfreq;
+        }
+
+        avg_sharer = static_cast<double>(sum_sharer) / rec_acs_blk.size();
+        avg_freq   = static_cast<double>(sum_freq)   / rec_acs_blk.size();
+    }
+
+
+}
+
+int gmmu_t::get_threshold(struct VABlock_config* cfg, bool prefetch){
+    int thr = 1;
+    if(over_sub){
+        double S;
+        double F;
+        
+        if(cfg->safe_recent_utlbs.size() < N_RECENT)
+        {
+            S = avg_sharer;
+            F = avg_freq;
+        }else {
+            S = static_cast<double>(cfg->safe_num_sharer);
+            F = static_cast<double>(cfg->safe_chgfreq_score);
+		if(!prefetch) {
+			return 50;
+		}
+        }
+        
+        const double a = 2.0;
+        const double b = 0.3;
+        const double c = 4.0;
+        const double d = 10.0;
+
+        const double x = a * (S - c) + b * (F - d);
+        double thr_d = 100.0 / (1.0 + std::exp(x));
+        thr = static_cast<int>(std::lround(thr_d));
+        
+        thr = 100 - thr;
+        float write_ratio = cfg->write_ratio.avg();
+        float temp_regular_factor = Pattern_score[WRITE_TYPE].regular_score * write_ratio + Pattern_score[READ_TYPE].regular_score * (1.0f - write_ratio);
+        
+		if(temp_regular_factor > 0.45f)
+			temp_regular_factor += 0.1f;
+		if(temp_regular_factor > 1.0f)
+			temp_regular_factor = 1.0f;
+		
+		float regular_factor = 0.4f + (0.6f * temp_regular_factor);
+
+        thr = std::lround((float)thr * regular_factor);
+        if(prefetch)
+            thr = 100 - thr;
+
+        if(thr < 1)
+            thr = 1;
+        else if(thr > 99)
+            thr = 99;
+    }
+    return thr;
+}
+
+void gmmu_t::push_recent_block(struct VABlock_config *cfg, mem_addr_t addr){
+    for(std::deque<struct recent_access_block>::iterator it = rec_acs_blk.begin(); it != rec_acs_blk.end(); it++){
+        if(it->addr == addr){
+            it->num_sharer = cfg->safe_num_sharer;
+            it->chgfreq    = cfg->safe_chgfreq_score;
+            struct recent_access_block tmp = *it;
+            rec_acs_blk.erase(it);
+            rec_acs_blk.push_front(tmp);
+            return;
+        } 
+    }
+
+    if(rec_acs_blk.size() == RECENT_BLOCK){
+        rec_acs_blk.pop_back();
+    }
+    struct recent_access_block newblk;
+    newblk.addr = addr;
+    newblk.num_sharer = cfg->safe_num_sharer;
+    newblk.chgfreq = cfg->safe_chgfreq_score;
+    rec_acs_blk.push_front(newblk);
+}
+
 void gmmu_t::do_hardware_prefetch (std::map<mem_addr_t, std::list<mem_fetch*> > &page_fault_this_turn) {
     // now decide on transfers as a group of page faults and prefetches
     if ( !page_fault_this_turn.empty() ) {
@@ -3642,12 +3981,13 @@ void gmmu_t::do_hardware_prefetch (std::map<mem_addr_t, std::list<mem_fetch*> > 
 
                     cur_transfer_faulty_pages.push_back(m_gpu->get_global_memory()->get_page_num(page_addr));
                 }
-
                 if ( prefetcher == hwardware_prefetcher::TBN ) {
                     struct lp_tree_node* root = get_lp_node(lp_pf_iter->first);
-                    traverse_and_fill_lp_tree(root, schedulable_basic_blocks);
+                    struct VABlock_config* cfg = VABlock_info[root->addr];
+                    int thr = get_threshold(cfg, PREFETCH_FLAG);
+                    fprintf(stdout, "SYSTEM::PREFETCH::addr:%x, thr:%d============\n", root->addr, thr);
+                    traverse_and_fill_lp_tree(root, thr, schedulable_basic_blocks);
                 }
-
                 for (std::set<mem_addr_t>::iterator bb = schedulable_basic_blocks.begin(); bb != schedulable_basic_blocks.end(); bb++) {
 
 		    block_access_list.push_back(std::make_pair(gpu_tot_sim_cycle + gpu_sim_cycle, *bb));
